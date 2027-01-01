@@ -58,7 +58,20 @@ function Install-Steady {
 function Uninstall-Steady {
     Write-Host "=== LocationGlue Uninstall ===" -ForegroundColor Cyan
 
-    # Kill any running instances
+    # Graceful shutdown via named event, then kill any stragglers
+    $shutdownEvent = $null
+    if ([System.Threading.EventWaitHandle]::TryOpenExisting("LocationGlue_Shutdown", [ref]$shutdownEvent)) {
+        try {
+            $shutdownEvent.Set()
+            for ($i = 0; $i -lt 50; $i++) {
+                Start-Sleep -Milliseconds 100
+                if (-not (Get-Process -Name "LocationGlue" -ErrorAction SilentlyContinue)) { break }
+            }
+        }
+        finally {
+            $shutdownEvent.Dispose()
+        }
+    }
     Get-Process -Name "LocationGlue" -ErrorAction SilentlyContinue | Stop-Process -Force
     Write-Host "[OK]  Stopped running instances"
 
