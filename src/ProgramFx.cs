@@ -39,6 +39,8 @@ class LocationGlue
     static extern bool AttachConsole(int dwProcessId);
     [DllImport("kernel32.dll")]
     static extern bool AllocConsole();
+    [DllImport("kernel32.dll")]
+    static extern bool FreeConsole();
 
     const int ATTACH_PARENT_PROCESS = -1;
     const string TaskXmlFmt = @"<?xml version=""1.0"" encoding=""UTF-16""?>
@@ -74,10 +76,10 @@ class LocationGlue
 
         if (cmd == "run")
         {
-            // Attach to an existing console if launched from a terminal; never allocate
-            // a window here so Task Scheduler logon starts stay completely silent.
-            bool hasConsole = AttachConsole(ATTACH_PARENT_PROCESS);
-            RunForeground(hasConsole);
+            // A background watcher must not be attached to the launching terminal,
+            // otherwise closing that terminal terminates the watcher too.
+            FreeConsole();
+            RunForeground();
             return;
         }
 
@@ -87,7 +89,6 @@ class LocationGlue
 
         switch (cmd)
         {
-            case "run":       RunForeground(false); break;
             case "install":   Install(); break;
             case "uninstall": Uninstall(); break;
             case "status":    Status(); break;
@@ -96,20 +97,16 @@ class LocationGlue
         }
     }
 
-    static void RunForeground(bool hasConsole)
+    static void RunForeground()
     {
         bool createdNew;
         using (var instanceMutex = new Mutex(true, InstanceMutexName, out createdNew))
         {
-            if (!createdNew)
-            {
-                if (hasConsole) Console.WriteLine("[INFO] LocationGlue is already running.");
-                return;
-            }
+            if (!createdNew) return;
 
             try
             {
-                RunWatcher(hasConsole);
+                RunWatcher();
             }
             finally
             {
@@ -118,21 +115,8 @@ class LocationGlue
         }
     }
 
-    static void RunWatcher(bool hasConsole)
+    static void RunWatcher()
     {
-        bool running = true;
-
-        // Ctrl+C handler — only fires when attached to an interactive console
-        if (hasConsole)
-        {
-            Console.CancelKeyPress += (s, e) =>
-            {
-                e.Cancel = true;
-                running = false;
-                Console.WriteLine("\n[LG] Shutting down...");
-            };
-        }
-
         using (var stateMap = CreateStateMap())
         using (var shutdownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ShutdownEventName))
         using (var watcher = new GeoCoordinateWatcher(GeoPositionAccuracy.Default))
@@ -149,11 +133,10 @@ class LocationGlue
 
             int retryDelayMs = MinRetryDelayMs;
 
-            // Keep alive until shutdown signal or Ctrl+C
-            while (running)
+            // Keep alive until the shutdown event is signaled
+            while (true)
             {
-                int signaled = WaitHandle.WaitAny(new WaitHandle[] { shutdownEvent }, 1000);
-                if (signaled == 0) break;
+                if (shutdownEvent.WaitOne(1000)) break;
 
                 // Periodically check if watcher is still healthy
                 if (watcher.Status == GeoPositionStatus.Disabled || watcher.Status == GeoPositionStatus.NoData)

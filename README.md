@@ -1,7 +1,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows%2011-0078D6?logo=windows&logoColor=white" alt="Windows 11">
   <img src="https://img.shields.io/badge/.NET-4.8-512BD4?logo=.net&logoColor=white" alt=".NET Framework 4.8">
-  <img src="https://img.shields.io/badge/size-19.5%20KB-brightgreen" alt="19.5 KB">
+  <img src="https://img.shields.io/badge/size-19.0%20KB-brightgreen" alt="19.0 KB">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License">
 </p>
 
@@ -29,7 +29,7 @@ Instead of fighting Windows to hide the icon (which doesn't work reliably on new
 
 | Metric | Value |
 |--------|-------|
-| Binary size | 19.5 KB |
+| Binary size | 19.0 KB |
 | Private memory | ~17 MB |
 | CPU usage | 0% when idle |
 | Window | None (Task Scheduler runs hidden at logon) |
@@ -60,7 +60,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe `
 
 ### FAQ
 
-**Q: Is this a virus?** No. The source code is ~666 lines of C# — read it yourself. It only opens a `GeoCoordinateWatcher` session and sleeps. No network, no persistent files. Creates only a Task Scheduler task for auto-start.
+**Q: Is this a virus?** No. The source code is ~649 lines of C# — read it yourself. It only opens a `GeoCoordinateWatcher` session and sleeps. No network, no persistent files. Creates only a Task Scheduler task for auto-start.
 
 **Q: Will this affect my privacy?** No. The location data is never read, stored, or transmitted. The watcher is opened purely to keep the icon visible.
 
@@ -85,7 +85,7 @@ Windows 11 在系统托盘区显示一个"位置正在使用"图标（一个箭�
 
 | 指标 | 数值 |
 |------|------|
-| 二进制大小 | 19.5 KB |
+| 二进制大小 | 19.0 KB |
 | 私有内存 | ~17 MB |
 | CPU 占用 | 空闲时 0% |
 | 窗口 | 无（Task Scheduler 登录时隐藏启动） |
@@ -116,7 +116,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe `
 
 ### 常见问题
 
-**Q: 这是病毒吗？** 不是。源代码约 666 行 C#——自己看。它只打开一个 `GeoCoordinateWatcher` 会话然后休眠。无网络、无持久化文件写入。仅创建一个 Task Scheduler 任务用于开机自启。
+**Q: 这是病毒吗？** 不是。源代码约 649 行 C#——自己看。它只打开一个 `GeoCoordinateWatcher` 会话然后休眠。无网络、无持久化文件写入。仅创建一个 Task Scheduler 任务用于开机自启。
 
 **Q: 会影响隐私吗？** 不会。位置数据从未被读取、存储或传输。打开 watcher 纯粹是为了保持图标可见。
 
