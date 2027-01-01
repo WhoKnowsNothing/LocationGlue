@@ -60,7 +60,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe `
 
 ### FAQ
 
-**Q: Is this a virus?** No. The source code is ~649 lines of C# — read it yourself. It only opens a `GeoCoordinateWatcher` session and sleeps. No network, no persistent files. Creates only a Task Scheduler task for auto-start.
+**Q: Is this a virus?** No. The source code is ~651 lines of C# — read it yourself. It only opens a `GeoCoordinateWatcher` session and sleeps. No network, no persistent files. Creates only a Task Scheduler task for auto-start.
 
 **Q: Will this affect my privacy?** No. The location data is never read, stored, or transmitted. The watcher is opened purely to keep the icon visible.
 
@@ -116,7 +116,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe `
 
 ### 常见问题
 
-**Q: 这是病毒吗？** 不是。源代码约 649 行 C#——自己看。它只打开一个 `GeoCoordinateWatcher` 会话然后休眠。无网络、无持久化文件写入。仅创建一个 Task Scheduler 任务用于开机自启。
+**Q: 这是病毒吗？** 不是。源代码约 651 行 C#——自己看。它只打开一个 `GeoCoordinateWatcher` 会话然后休眠。无网络、无持久化文件写入。仅创建一个 Task Scheduler 任务用于开机自启。
 
 **Q: 会影响隐私吗？** 不会。位置数据从未被读取、存储或传输。打开 watcher 纯粹是为了保持图标可见。
 

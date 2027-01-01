@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **No more Explorer restart on uninstall/reinstall.** Removed the forced `explorer.exe` kill/restart; open File Explorer windows are no longer closed and the taskbar no longer blinks.
 - **Fresh install no longer runs the uninstall path.** `Setup` install now only stops stale instances before creating the task.
 - **Single instance enforced.** `run` uses a named mutex, and the scheduled task sets `MultipleInstancesPolicy` to `IgnoreNew`; duplicate launches exit quietly.
+- **Lower idle wake-up rate.** The watcher health check now runs every 10 s instead of every 1 s; shutdown signaling and location updates remain event-driven and immediate.
 - **Bounded retry backoff when location is disabled.** Watcher restarts now back off from 3 s up to 60 s instead of retrying every ~3 s forever.
 - **Correct private memory reporting.** `status` now uses `PrivateMemorySize64` (shown with one decimal) instead of the working set.
 - **Watcher state is observable.** The running instance publishes its `GeoPositionStatus` through named shared memory; `status` reports `Active (Ready)`, `Initializing`, `NoData`, or `Unavailable` with a hint when Location Services are disabled.

@@ -28,6 +28,7 @@ class LocationGlue
     const int PidOffset             = 4;
     const int MinRetryDelayMs       = 3000;
     const int MaxRetryDelayMs       = 60000;
+    const int HealthCheckIntervalMs = 10000;
 
     struct WatcherState
     {
@@ -133,10 +134,11 @@ class LocationGlue
 
             int retryDelayMs = MinRetryDelayMs;
 
-            // Keep alive until the shutdown event is signaled
+            // Keep alive until the shutdown event is signaled; health is checked
+            // only every HealthCheckIntervalMs (location updates remain event-driven).
             while (true)
             {
-                if (shutdownEvent.WaitOne(1000)) break;
+                if (shutdownEvent.WaitOne(HealthCheckIntervalMs)) break;
 
                 // Periodically check if watcher is still healthy
                 if (watcher.Status == GeoPositionStatus.Disabled || watcher.Status == GeoPositionStatus.NoData)
