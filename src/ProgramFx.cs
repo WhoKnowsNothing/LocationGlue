@@ -4,15 +4,14 @@
  *
  * Uses System.Device.Location.GeoCoordinateWatcher (no WinRT needed).
  *
- * v1.2.1 — Single-instance guard, retry backoff, shared state, no Explorer restart.
+ * v1.2.1 — Single-instance guard, retry backoff, PID-backed shared state,
+ *          no Explorer restart.
  */
 
 using System;
-using System.Collections.Generic;
 using System.Device.Location;
 using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
-using System.Management;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
@@ -22,9 +21,19 @@ class LocationGlue
     const string Version            = "1.2.1";
     const string TaskName           = "LocationGlue";
     const string InstanceMutexName  = "LocationGlue_Run_Instance";
+    const string ShutdownEventName  = "LocationGlue_Shutdown";
     const string StateMapName       = "LocationGlue_State_v1";
+    const int StateMapSize          = 8;
+    const int StateOffset           = 0;
+    const int PidOffset             = 4;
     const int MinRetryDelayMs       = 3000;
     const int MaxRetryDelayMs       = 60000;
+
+    struct WatcherState
+    {
+        public byte StatusCode;
+        public int Pid;
+    }
 
     [DllImport("kernel32.dll")]
     static extern bool AttachConsole(int dwProcessId);
@@ -124,60 +133,45 @@ class LocationGlue
             };
         }
 
-        MemoryMappedFile stateMap = null;
-        try
+        using (var stateMap = CreateStateMap())
+        using (var shutdownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ShutdownEventName))
+        using (var watcher = new GeoCoordinateWatcher(GeoPositionAccuracy.Default))
         {
-            stateMap = MemoryMappedFile.CreateOrOpen(StateMapName, 16);
-            PublishPid(stateMap, Process.GetCurrentProcess().Id);
-        }
-        catch { }
-
-        try
-        {
-            // Named event so the uninstaller can signal a graceful shutdown
-            using (var shutdownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, @"LocationGlue_Shutdown"))
-            using (var watcher = new GeoCoordinateWatcher(GeoPositionAccuracy.Default))
+            watcher.MovementThreshold = 10000; // 10km — almost never fires
+            watcher.StatusChanged += (s, e) => PublishState(stateMap, e.Status);
+            watcher.PositionChanged += (s, e) =>
             {
-                watcher.MovementThreshold = 10000; // 10km — almost never fires
-                watcher.StatusChanged += (s, e) => PublishState(stateMap, e.Status);
-                watcher.PositionChanged += (s, e) =>
+                // Discard — just keep the session alive
+            };
+
+            watcher.Start();
+            PublishState(stateMap, watcher.Status);
+
+            int retryDelayMs = MinRetryDelayMs;
+
+            // Keep alive until shutdown signal or Ctrl+C
+            while (running)
+            {
+                int signaled = WaitHandle.WaitAny(new WaitHandle[] { shutdownEvent }, 1000);
+                if (signaled == 0) break;
+
+                // Periodically check if watcher is still healthy
+                if (watcher.Status == GeoPositionStatus.Disabled || watcher.Status == GeoPositionStatus.NoData)
                 {
-                    // Discard — just keep the session alive
-                };
-
-                watcher.Start();
-                PublishState(stateMap, watcher.Status);
-
-                int retryDelayMs = MinRetryDelayMs;
-
-                // Keep alive until shutdown signal or Ctrl+C
-                while (running)
-                {
-                    int signaled = WaitHandle.WaitAny(new WaitHandle[] { shutdownEvent }, 1000);
-                    if (signaled == 0) break;
-
-                    // Periodically check if watcher is still healthy
-                    if (watcher.Status == GeoPositionStatus.Disabled || watcher.Status == GeoPositionStatus.NoData)
-                    {
-                        watcher.Stop();
-                        PublishState(stateMap, watcher.Status);
-                        if (shutdownEvent.WaitOne(retryDelayMs)) break;
-                        watcher.Start();
-                        PublishState(stateMap, watcher.Status);
-                        retryDelayMs = Math.Min(retryDelayMs * 2, MaxRetryDelayMs);
-                    }
-                    else
-                    {
-                        retryDelayMs = MinRetryDelayMs;
-                    }
+                    watcher.Stop();
+                    PublishState(stateMap, watcher.Status);
+                    if (shutdownEvent.WaitOne(retryDelayMs)) break;
+                    watcher.Start();
+                    PublishState(stateMap, watcher.Status);
+                    retryDelayMs = Math.Min(retryDelayMs * 2, MaxRetryDelayMs);
                 }
-
-                watcher.Stop();
+                else
+                {
+                    retryDelayMs = MinRetryDelayMs;
+                }
             }
-        }
-        finally
-        {
-            if (stateMap != null) stateMap.Dispose();
+
+            watcher.Stop();
         }
     }
 
@@ -193,43 +187,61 @@ class LocationGlue
         }
     }
 
+    static MemoryMappedFile CreateStateMap()
+    {
+        MemoryMappedFile map = null;
+        try
+        {
+            map = MemoryMappedFile.CreateOrOpen(StateMapName, StateMapSize);
+            using (var accessor = map.CreateViewAccessor(0, StateMapSize))
+                accessor.Write(PidOffset, Process.GetCurrentProcess().Id);
+            return map;
+        }
+        catch
+        {
+            if (map != null) map.Dispose();
+            return null;
+        }
+    }
+
     static void PublishState(MemoryMappedFile map, GeoPositionStatus status)
     {
         if (map == null) return;
         try
         {
-            using (var accessor = map.CreateViewAccessor(0, 8))
-                accessor.Write(0, StateToCode(status));
+            using (var accessor = map.CreateViewAccessor(0, StateMapSize))
+                accessor.Write(StateOffset, StateToCode(status));
         }
         catch { }
     }
 
-    static void PublishPid(MemoryMappedFile map, int pid)
+    // The watcher is the only process that creates the shared state map,
+    // so its published PID identifies the running instance unambiguously.
+    static Process GetRunningWatcher(out WatcherState state)
     {
-        if (map == null) return;
-        try
-        {
-            using (var accessor = map.CreateViewAccessor(0, 8))
-                accessor.Write(4, pid);
-        }
-        catch { }
-    }
-
-    static bool TryReadState(out byte code, out int watcherPid)
-    {
-        code = 0;
-        watcherPid = 0;
+        state = new WatcherState();
         try
         {
             using (var map = MemoryMappedFile.OpenExisting(StateMapName))
-            using (var accessor = map.CreateViewAccessor(0, 8))
+            using (var accessor = map.CreateViewAccessor(0, StateMapSize))
             {
-                code = accessor.ReadByte(0);
-                watcherPid = accessor.ReadInt32(4);
-                return true;
+                state.StatusCode = accessor.ReadByte(StateOffset);
+                state.Pid = accessor.ReadInt32(PidOffset);
             }
         }
-        catch { return false; }
+        catch { return null; }
+
+        if (state.Pid <= 0) return null;
+
+        try
+        {
+            var process = Process.GetProcessById(state.Pid);
+            if (string.Equals(process.ProcessName, "LocationGlue", StringComparison.OrdinalIgnoreCase))
+                return process;
+            process.Dispose();
+        }
+        catch { }
+        return null;
     }
 
     static string DescribeState(byte code)
@@ -258,176 +270,32 @@ class LocationGlue
         }
     }
 
-    class ProcessInfo
+    static bool StopRunningInstances()
     {
-        public string CommandLine;
-        public int ParentProcessId;
-    }
-
-    static Dictionary<int, ProcessInfo> QueryProcessInfo()
-    {
-        var map = new Dictionary<int, ProcessInfo>();
-        try
+        WatcherState state;
+        using (var watcher = GetRunningWatcher(out state))
         {
-            using (var searcher = new ManagementObjectSearcher(
-                "SELECT ProcessId, ParentProcessId, CommandLine FROM Win32_Process WHERE Name = 'LocationGlue.exe'"))
-            using (var results = searcher.Get())
-            {
-                foreach (ManagementObject mo in results)
-                {
-                    try
-                    {
-                        if (mo["ProcessId"] == null) continue;
-                        var info = new ProcessInfo
-                        {
-                            CommandLine = mo["CommandLine"] as string,
-                            ParentProcessId = mo["ParentProcessId"] != null
-                                ? Convert.ToInt32(mo["ParentProcessId"]) : 0,
-                        };
-                        map[Convert.ToInt32(mo["ProcessId"])] = info;
-                    }
-                    catch { }
-                    finally
-                    {
-                        mo.Dispose();
-                    }
-                }
-            }
-        }
-        catch { /* WMI unavailable — fall back to shared state */ }
-        return map;
-    }
+            if (watcher == null) return false;
 
-    static bool IsWatcherCommandLine(string commandLine)
-    {
-        if (string.IsNullOrEmpty(commandLine)) return false;
-
-        string rest = commandLine.Trim();
-        if (rest.StartsWith("\""))
-        {
-            int closing = rest.IndexOf('"', 1);
-            rest = closing >= 0 ? rest.Substring(closing + 1) : "";
-        }
-        else
-        {
-            int space = rest.IndexOfAny(new[] { ' ', '\t' });
-            rest = space >= 0 ? rest.Substring(space + 1) : "";
-        }
-
-        rest = rest.Trim();
-        if (rest.Length == 0) return true;
-
-        int end = rest.IndexOfAny(new[] { ' ', '\t' });
-        string first = (end >= 0 ? rest.Substring(0, end) : rest).ToLowerInvariant();
-        return first == "run";
-    }
-
-    // Only watcher processes ("run" or no arguments) count as running instances.
-    // Helper invocations (setup/status/install/uninstall) share the same image name
-    // and must never be reported or killed as watchers.
-    static List<Process> GetWatcherProcesses(int selfPid)
-    {
-        byte stateCode;
-        int statePid;
-        bool hasState = TryReadState(out stateCode, out statePid);
-
-        var processInfo = QueryProcessInfo();
-        var allPids = new HashSet<int>(processInfo.Keys);
-        var watchers = new List<Process>();
-
-        foreach (var p in Process.GetProcessesByName("LocationGlue"))
-        {
-            try
-            {
-                allPids.Add(p.Id);
-                if (p.Id == selfPid)
-                {
-                    p.Dispose();
-                    continue;
-                }
-
-                ProcessInfo info;
-                processInfo.TryGetValue(p.Id, out info);
-
-                bool isWatcher;
-                if (info != null && info.CommandLine != null)
-                {
-                    isWatcher = IsWatcherCommandLine(info.CommandLine);
-                }
-                else if (statePid != 0)
-                {
-                    // Elevated watcher publishes its PID; helper processes never match it.
-                    isWatcher = p.Id == statePid;
-                }
-                else if (hasState && stateCode != 0)
-                {
-                    // Older v1.2.1 watcher (no PID published): elevated and readable only
-                    // via WMI. Exclude elevated helpers, whose parent is LocationGlue.exe.
-                    isWatcher = info == null || !allPids.Contains(info.ParentProcessId);
-                }
-                else
-                {
-                    isWatcher = false;
-                }
-
-                if (isWatcher)
-                    watchers.Add(p);
-                else
-                    p.Dispose();
-            }
-            catch
-            {
-                try { p.Dispose(); } catch { }
-            }
-        }
-
-        return watchers;
-    }
-
-    static int CountWatchers(int selfPid)
-    {
-        var watchers = GetWatcherProcesses(selfPid);
-        foreach (var p in watchers) p.Dispose();
-        return watchers.Count;
-    }
-
-    static void StopRunningInstances(int selfPid)
-    {
-        // Step 1: Graceful shutdown via named event
-        if (CountWatchers(selfPid) > 0)
-        {
             try
             {
                 EventWaitHandle shutdownEvent;
-                if (EventWaitHandle.TryOpenExisting(@"LocationGlue_Shutdown", out shutdownEvent))
+                if (EventWaitHandle.TryOpenExisting(ShutdownEventName, out shutdownEvent))
                 {
                     shutdownEvent.Set();
                     shutdownEvent.Dispose();
-
-                    // Wait up to 5 seconds for graceful exit
-                    for (int i = 0; i < 50; i++)
-                    {
-                        Thread.Sleep(100);
-                        if (CountWatchers(selfPid) == 0) break;
-                    }
+                    if (watcher.WaitForExit(5000)) return true;
                 }
             }
-            catch { /* best effort */ }
-        }
+            catch { /* fall through to hard kill */ }
 
-        // Step 2: Hard kill any stragglers
-        foreach (var p in GetWatcherProcesses(selfPid))
-        {
             try
             {
-                p.Kill();
-                p.WaitForExit(3000);
+                watcher.Kill();
+                watcher.WaitForExit(3000);
             }
             catch { }
-            finally
-            {
-                p.Dispose();
-            }
+            return true;
         }
     }
 
@@ -536,10 +404,8 @@ class LocationGlue
             }
         }
 
-        int selfPid = Process.GetCurrentProcess().Id;
-
-        StopRunningInstances(selfPid);
-        Console.WriteLine("[OK]  Stopped running instances");
+        bool stopped = StopRunningInstances();
+        Console.WriteLine(stopped ? "[OK]  Stopped running instance" : "[OK]  No running instance");
 
         // Step 2: Remove scheduled task
         var psiTask = new ProcessStartInfo
@@ -609,56 +475,41 @@ class LocationGlue
 
         Console.WriteLine();
 
-        // ---- Running instances ----
-        int selfPid = Process.GetCurrentProcess().Id;
-        var running = GetWatcherProcesses(selfPid);
-        int otherCount = 0;
-        foreach (var p in running)
+        // ---- Running instance ----
+        WatcherState state;
+        using (var watcher = GetRunningWatcher(out state))
         {
-            try
+            if (watcher == null)
             {
-                if (p.Id == selfPid) continue;
-                otherCount++;
-                double memMB = p.PrivateMemorySize64 / 1024.0 / 1024.0;
-                TimeSpan uptime = DateTime.Now - p.StartTime;
-                string uptimeStr = uptime.TotalDays >= 1
-                    ? string.Format("{0}d {1}h {2}m", (int)uptime.TotalDays, uptime.Hours, uptime.Minutes)
-                    : string.Format("{0}h {1}m {2}s", uptime.Hours, uptime.Minutes, uptime.Seconds);
-                Console.WriteLine("  Running instance #{0}:", otherCount);
-                Console.WriteLine("    PID:       {0}", p.Id);
-                Console.WriteLine("    Started:   {0:yyyy-MM-dd HH:mm:ss}", p.StartTime);
-                Console.WriteLine("    Uptime:    {0}", uptimeStr);
-                Console.WriteLine("    Memory:    {0:0.0} MB (private)", memMB);
-            }
-            finally
-            {
-                p.Dispose();
-            }
-        }
-
-        if (otherCount == 0)
-        {
-            Console.WriteLine("  Status:      NOT RUNNING");
-        }
-        else
-        {
-            Console.WriteLine();
-            Console.WriteLine("  Total running: {0} instance(s)", otherCount);
-
-            byte stateCode;
-            int statePid;
-            if (TryReadState(out stateCode, out statePid))
-            {
-                Console.WriteLine("  Location:    {0}", DescribeState(stateCode));
-                if (stateCode == 2)
-                {
-                    Console.WriteLine("               Enable Settings > Privacy & security > Location");
-                    Console.WriteLine("               and 'Let desktop apps access your location'.");
-                }
+                Console.WriteLine("  Status:      NOT RUNNING");
             }
             else
             {
-                Console.WriteLine("  Location:    Unknown (state not published)");
+                try
+                {
+                    double memMB = watcher.PrivateMemorySize64 / 1024.0 / 1024.0;
+                    TimeSpan uptime = DateTime.Now - watcher.StartTime;
+                    string uptimeStr = uptime.TotalDays >= 1
+                        ? string.Format("{0}d {1}h {2}m", (int)uptime.TotalDays, uptime.Hours, uptime.Minutes)
+                        : string.Format("{0}h {1}m {2}s", uptime.Hours, uptime.Minutes, uptime.Seconds);
+
+                    Console.WriteLine("  Running instance:");
+                    Console.WriteLine("    PID:       {0}", watcher.Id);
+                    Console.WriteLine("    Started:   {0:yyyy-MM-dd HH:mm:ss}", watcher.StartTime);
+                    Console.WriteLine("    Uptime:    {0}", uptimeStr);
+                    Console.WriteLine("    Memory:    {0:0.0} MB (private)", memMB);
+                    Console.WriteLine();
+                    Console.WriteLine("  Location:    {0}", DescribeState(state.StatusCode));
+                    if (state.StatusCode == 2)
+                    {
+                        Console.WriteLine("               Enable Settings > Privacy & security > Location");
+                        Console.WriteLine("               and 'Let desktop apps access your location'.");
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    Console.WriteLine("  Status:      NOT RUNNING");
+                }
             }
         }
 
@@ -749,7 +600,7 @@ class LocationGlue
         if (line == "I" && !installed)
         {
             // Stop any manually started instances first (no task exists yet)
-            StopRunningInstances(Process.GetCurrentProcess().Id);
+            StopRunningInstances();
             Install();
             Console.WriteLine();
             Console.WriteLine("Starting now...");

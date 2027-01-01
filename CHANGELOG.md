@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bounded retry backoff when location is disabled.** Watcher restarts now back off from 3 s up to 60 s instead of retrying every ~3 s forever.
 - **Correct private memory reporting.** `status` now uses `PrivateMemorySize64` (shown with one decimal) instead of the working set.
 - **Watcher state is observable.** The running instance publishes its `GeoPositionStatus` through named shared memory; `status` reports `Active (Ready)`, `Initializing`, `NoData`, or `Unavailable` with a hint when Location Services are disabled.
-- **`status` no longer counts helper processes as running instances.** Only watcher processes (`run` or no arguments) are listed and stopped; `setup`/`status`/`install`/`uninstall` invocations that share the same image name are ignored. The watcher also publishes its PID in shared state, and elevated legacy instances are matched through WMI.
+- **`status` and uninstall only track the real watcher.** The watcher publishes its PID and status through named shared state; helper invocations (`setup`/`status`/`install`/`uninstall`) are never reported or terminated, and no process-name or WMI scanning is needed.
 - **Legacy Startup shortcut cleanup implemented in the C# installer**, matching the PowerShell script and documentation.
 - **Ctrl+C only wired when a real console is attached.** `run` attaches to an existing terminal console if present and never allocates a window at logon.
 
