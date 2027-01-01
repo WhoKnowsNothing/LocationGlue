@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.1] — 2027-01-02
+
+### Fixed
+
+- **No more Explorer restart on uninstall/reinstall.** Removed the forced `explorer.exe` kill/restart; open File Explorer windows are no longer closed and the taskbar no longer blinks.
+- **Fresh install no longer runs the uninstall path.** `Setup` install now only stops stale instances before creating the task.
+- **Single instance enforced.** `run` uses a named mutex, and the scheduled task sets `MultipleInstancesPolicy` to `IgnoreNew`; duplicate launches exit quietly.
+- **Bounded retry backoff when location is disabled.** Watcher restarts now back off from 3 s up to 60 s instead of retrying every ~3 s forever.
+- **Correct private memory reporting.** `status` now uses `PrivateMemorySize64` (shown with one decimal) instead of the working set.
+- **Watcher state is observable.** The running instance publishes its `GeoPositionStatus` through named shared memory; `status` reports `Active (Ready)`, `Initializing`, `NoData`, or `Unavailable` with a hint when Location Services are disabled.
+- **Legacy Startup shortcut cleanup implemented in the C# installer**, matching the PowerShell script and documentation.
+- **Ctrl+C only wired when a real console is attached.** `run` attaches to an existing terminal console if present and never allocates a window at logon.
+
+### Changed
+
+- **Version string centralized** in a single `Version` constant (now `1.2.1`).
+- **PowerShell uninstaller now signals graceful shutdown** before force-killing stragglers.
+- **Documentation corrected:** removed the nonexistent "30-min interval" claim, updated binary size to 19.5 KB and measured private memory to ~17 MB, and added `System.Core.dll` to the build command.
+
+---
+
 ## [1.2.0] — 2026-06-04
 
 ### Changed

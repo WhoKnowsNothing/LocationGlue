@@ -4,20 +4,25 @@
  *
  * Uses System.Device.Location.GeoCoordinateWatcher (no WinRT needed).
  *
- * v1.2.0 — Task Scheduler for auto-start (more reliable than Startup folder),
- *          reverted to winexe (no console window).
+ * v1.2.1 — Single-instance guard, retry backoff, shared state, no Explorer restart.
  */
 
 using System;
 using System.Device.Location;
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
 
 class LocationGlue
 {
-    const string TaskName   = "LocationGlue";
+    const string Version            = "1.2.1";
+    const string TaskName           = "LocationGlue";
+    const string InstanceMutexName  = "LocationGlue_Run_Instance";
+    const string StateMapName       = "LocationGlue_State_v1";
+    const int MinRetryDelayMs       = 3000;
+    const int MaxRetryDelayMs       = 60000;
 
     [DllImport("kernel32.dll")]
     static extern bool AttachConsole(int dwProcessId);
@@ -38,6 +43,7 @@ class LocationGlue
     </Principal>
   </Principals>
   <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -55,14 +61,22 @@ class LocationGlue
     {
         string cmd = args.Length > 0 ? args[0].ToLower() : "run";
 
+        if (cmd == "run")
+        {
+            // Attach to an existing console if launched from a terminal; never allocate
+            // a window here so Task Scheduler logon starts stay completely silent.
+            bool hasConsole = AttachConsole(ATTACH_PARENT_PROCESS);
+            RunForeground(hasConsole);
+            return;
+        }
+
         // For non-run commands, attach to parent console so output is visible.
-        // The "run" command deliberately skips this → no window at logon.
-        if (cmd != "run" && !AttachConsole(ATTACH_PARENT_PROCESS))
+        if (!AttachConsole(ATTACH_PARENT_PROCESS))
             AllocConsole();
 
         switch (cmd)
         {
-            case "run":       RunForeground(); break;
+            case "run":       RunForeground(false); break;
             case "install":   Install(); break;
             case "uninstall": Uninstall(); break;
             case "status":    Status(); break;
@@ -71,51 +85,142 @@ class LocationGlue
         }
     }
 
-    static void RunForeground()
+    static void RunForeground(bool hasConsole)
+    {
+        bool createdNew;
+        using (var instanceMutex = new Mutex(true, InstanceMutexName, out createdNew))
+        {
+            if (!createdNew)
+            {
+                if (hasConsole) Console.WriteLine("[INFO] LocationGlue is already running.");
+                return;
+            }
+
+            try
+            {
+                RunWatcher(hasConsole);
+            }
+            finally
+            {
+                try { instanceMutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+
+    static void RunWatcher(bool hasConsole)
     {
         bool running = true;
 
-        // Ctrl+C handler — only fires when run from terminal
-        Console.CancelKeyPress += (s, e) =>
+        // Ctrl+C handler — only fires when attached to an interactive console
+        if (hasConsole)
         {
-            e.Cancel = true;
-            running = false;
-            Console.WriteLine("\n[LG] Shutting down...");
-        };
+            Console.CancelKeyPress += (s, e) =>
+            {
+                e.Cancel = true;
+                running = false;
+                Console.WriteLine("\n[LG] Shutting down...");
+            };
+        }
 
-        // Named event so the uninstaller can signal a graceful shutdown
-        using (var shutdownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, @"LocationGlue_Shutdown"))
-        using (var watcher = new GeoCoordinateWatcher(GeoPositionAccuracy.Default))
+        MemoryMappedFile stateMap = null;
+        try { stateMap = MemoryMappedFile.CreateOrOpen(StateMapName, 16); } catch { }
+
+        try
         {
-            watcher.MovementThreshold = 10000; // 10km — almost never fires
-            watcher.StatusChanged += (s, e) =>
+            // Named event so the uninstaller can signal a graceful shutdown
+            using (var shutdownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, @"LocationGlue_Shutdown"))
+            using (var watcher = new GeoCoordinateWatcher(GeoPositionAccuracy.Default))
             {
-                // Quiet — winexe has no console to write to
-            };
-            watcher.PositionChanged += (s, e) =>
-            {
-                // Discard — just keep the session alive
-            };
-
-            watcher.Start();
-
-            // Keep alive until shutdown signal or Ctrl+C
-            while (running)
-            {
-                int signaled = WaitHandle.WaitAny(new WaitHandle[] { shutdownEvent }, 1000);
-                if (signaled == 0) break;
-
-                // Periodically check if watcher is still healthy
-                if (watcher.Status == GeoPositionStatus.Disabled || watcher.Status == GeoPositionStatus.NoData)
+                watcher.MovementThreshold = 10000; // 10km — almost never fires
+                watcher.StatusChanged += (s, e) => PublishState(stateMap, e.Status);
+                watcher.PositionChanged += (s, e) =>
                 {
-                    watcher.Stop();
-                    Thread.Sleep(2000);
-                    if (shutdownEvent.WaitOne(0)) break;
-                    watcher.Start();
-                }
-            }
+                    // Discard — just keep the session alive
+                };
 
-            watcher.Stop();
+                watcher.Start();
+                PublishState(stateMap, watcher.Status);
+
+                int retryDelayMs = MinRetryDelayMs;
+
+                // Keep alive until shutdown signal or Ctrl+C
+                while (running)
+                {
+                    int signaled = WaitHandle.WaitAny(new WaitHandle[] { shutdownEvent }, 1000);
+                    if (signaled == 0) break;
+
+                    // Periodically check if watcher is still healthy
+                    if (watcher.Status == GeoPositionStatus.Disabled || watcher.Status == GeoPositionStatus.NoData)
+                    {
+                        watcher.Stop();
+                        PublishState(stateMap, watcher.Status);
+                        if (shutdownEvent.WaitOne(retryDelayMs)) break;
+                        watcher.Start();
+                        PublishState(stateMap, watcher.Status);
+                        retryDelayMs = Math.Min(retryDelayMs * 2, MaxRetryDelayMs);
+                    }
+                    else
+                    {
+                        retryDelayMs = MinRetryDelayMs;
+                    }
+                }
+
+                watcher.Stop();
+            }
+        }
+        finally
+        {
+            if (stateMap != null) stateMap.Dispose();
+        }
+    }
+
+    static byte StateToCode(GeoPositionStatus status)
+    {
+        switch (status)
+        {
+            case GeoPositionStatus.Ready:         return 1;
+            case GeoPositionStatus.Disabled:      return 2;
+            case GeoPositionStatus.NoData:        return 3;
+            case GeoPositionStatus.Initializing:  return 4;
+            default:                              return 0;
+        }
+    }
+
+    static void PublishState(MemoryMappedFile map, GeoPositionStatus status)
+    {
+        if (map == null) return;
+        try
+        {
+            using (var accessor = map.CreateViewAccessor(0, 1))
+                accessor.Write(0, StateToCode(status));
+        }
+        catch { }
+    }
+
+    static bool TryReadState(out byte code)
+    {
+        code = 0;
+        try
+        {
+            using (var map = MemoryMappedFile.OpenExisting(StateMapName))
+            using (var accessor = map.CreateViewAccessor(0, 1))
+            {
+                code = accessor.ReadByte(0);
+                return true;
+            }
+        }
+        catch { return false; }
+    }
+
+    static string DescribeState(byte code)
+    {
+        switch (code)
+        {
+            case 1: return "Active (Ready)";
+            case 2: return "Unavailable — Location Services disabled";
+            case 3: return "NoData — waiting for location";
+            case 4: return "Initializing";
+            default: return "Unknown";
         }
     }
 
@@ -130,6 +235,66 @@ class LocationGlue
         {
             var principal = new WindowsPrincipal(identity);
             return principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+    }
+
+    static int CountOtherInstances(int selfPid)
+    {
+        int n = 0;
+        foreach (var p in Process.GetProcessesByName("LocationGlue"))
+        {
+            try
+            {
+                if (p.Id != selfPid) n++;
+            }
+            finally
+            {
+                p.Dispose();
+            }
+        }
+        return n;
+    }
+
+    static void StopRunningInstances(int selfPid)
+    {
+        // Step 1: Graceful shutdown via named event
+        if (CountOtherInstances(selfPid) > 0)
+        {
+            try
+            {
+                EventWaitHandle shutdownEvent;
+                if (EventWaitHandle.TryOpenExisting(@"LocationGlue_Shutdown", out shutdownEvent))
+                {
+                    shutdownEvent.Set();
+                    shutdownEvent.Dispose();
+
+                    // Wait up to 5 seconds for graceful exit
+                    for (int i = 0; i < 50; i++)
+                    {
+                        Thread.Sleep(100);
+                        if (CountOtherInstances(selfPid) == 0) break;
+                    }
+                }
+            }
+            catch { /* best effort */ }
+        }
+
+        // Step 2: Hard kill any stragglers
+        foreach (var p in Process.GetProcessesByName("LocationGlue"))
+        {
+            try
+            {
+                if (p.Id != selfPid)
+                {
+                    p.Kill();
+                    p.WaitForExit(3000);
+                }
+            }
+            catch { }
+            finally
+            {
+                p.Dispose();
+            }
         }
     }
 
@@ -163,6 +328,20 @@ class LocationGlue
         string exePath = GetExePath();
         string xmlFile = System.IO.Path.GetTempFileName();
         string userId  = Environment.UserDomainName + "\\" + Environment.UserName;
+
+        // Clean up legacy Startup shortcut from v1.1.x
+        string legacyShortcut = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+            "LocationGlue.lnk");
+        try
+        {
+            if (System.IO.File.Exists(legacyShortcut))
+            {
+                System.IO.File.Delete(legacyShortcut);
+                Console.WriteLine("[OK]  Removed legacy Startup shortcut.");
+            }
+        }
+        catch { /* best effort */ }
 
         try
         {
@@ -226,46 +405,10 @@ class LocationGlue
 
         int selfPid = Process.GetCurrentProcess().Id;
 
-        // Helper: count OTHER LocationGlue instances (excluding this uninstaller)
-        Func<int> otherCount = () =>
-        {
-            int n = 0;
-            foreach (var p in Process.GetProcessesByName("LocationGlue"))
-                if (p.Id != selfPid) n++;
-            return n;
-        };
-
-        // Step 1: Graceful shutdown via named event
-        if (otherCount() > 0)
-        {
-            try
-            {
-                EventWaitHandle shutdownEvent;
-                if (EventWaitHandle.TryOpenExisting(@"LocationGlue_Shutdown", out shutdownEvent))
-                {
-                    shutdownEvent.Set();
-                    shutdownEvent.Dispose();
-
-                    // Wait up to 5 seconds for graceful exit
-                    for (int i = 0; i < 50; i++)
-                    {
-                        Thread.Sleep(100);
-                        if (otherCount() == 0) break;
-                    }
-                }
-            }
-            catch { /* best effort */ }
-        }
-
-        // Step 2: Hard kill any stragglers
-        foreach (var p in Process.GetProcessesByName("LocationGlue"))
-        {
-            if (p.Id == selfPid) continue;
-            try { p.Kill(); } catch { }
-        }
+        StopRunningInstances(selfPid);
         Console.WriteLine("[OK]  Stopped running instances");
 
-        // Step 3: Remove scheduled task
+        // Step 2: Remove scheduled task
         var psiTask = new ProcessStartInfo
         {
             FileName  = "schtasks",
@@ -283,24 +426,13 @@ class LocationGlue
                 Console.WriteLine("[INFO] No scheduled task to remove (code {0})", p.ExitCode);
         }
 
-        // Step 4: Restart explorer to force taskbar refresh
-        try
-        {
-            Console.WriteLine("[LG] Restarting taskbar to refresh icon...");
-            foreach (var ep in Process.GetProcessesByName("explorer"))
-                ep.Kill();
-            Process.Start("explorer.exe");
-            Console.WriteLine("[OK]  Taskbar refreshed");
-        }
-        catch { /* best effort */ }
-
         Console.WriteLine("[DONE] LocationGlue uninstalled.");
     }
 
     static void Status()
     {
         Console.WriteLine("========================================");
-        Console.WriteLine("  LocationGlue v1.2.0");
+        Console.WriteLine("  LocationGlue v" + Version);
         Console.WriteLine("  Keep Windows 11 location icon steady");
         Console.WriteLine("========================================");
         Console.WriteLine();
@@ -350,18 +482,25 @@ class LocationGlue
         int otherCount = 0;
         foreach (var p in running)
         {
-            if (p.Id == selfPid) continue;
-            otherCount++;
-            long memMB = p.WorkingSet64 / 1024 / 1024;
-            TimeSpan uptime = DateTime.Now - p.StartTime;
-            string uptimeStr = uptime.TotalDays >= 1
-                ? string.Format("{0}d {1}h {2}m", (int)uptime.TotalDays, uptime.Hours, uptime.Minutes)
-                : string.Format("{0}h {1}m {2}s", uptime.Hours, uptime.Minutes, uptime.Seconds);
-            Console.WriteLine("  Running instance #{0}:", otherCount);
-            Console.WriteLine("    PID:       {0}", p.Id);
-            Console.WriteLine("    Started:   {0:yyyy-MM-dd HH:mm:ss}", p.StartTime);
-            Console.WriteLine("    Uptime:    {0}", uptimeStr);
-            Console.WriteLine("    Memory:    {0} MB (private)", memMB);
+            try
+            {
+                if (p.Id == selfPid) continue;
+                otherCount++;
+                double memMB = p.PrivateMemorySize64 / 1024.0 / 1024.0;
+                TimeSpan uptime = DateTime.Now - p.StartTime;
+                string uptimeStr = uptime.TotalDays >= 1
+                    ? string.Format("{0}d {1}h {2}m", (int)uptime.TotalDays, uptime.Hours, uptime.Minutes)
+                    : string.Format("{0}h {1}m {2}s", uptime.Hours, uptime.Minutes, uptime.Seconds);
+                Console.WriteLine("  Running instance #{0}:", otherCount);
+                Console.WriteLine("    PID:       {0}", p.Id);
+                Console.WriteLine("    Started:   {0:yyyy-MM-dd HH:mm:ss}", p.StartTime);
+                Console.WriteLine("    Uptime:    {0}", uptimeStr);
+                Console.WriteLine("    Memory:    {0:0.0} MB (private)", memMB);
+            }
+            finally
+            {
+                p.Dispose();
+            }
         }
 
         if (otherCount == 0)
@@ -372,6 +511,21 @@ class LocationGlue
         {
             Console.WriteLine();
             Console.WriteLine("  Total running: {0} instance(s)", otherCount);
+
+            byte stateCode;
+            if (TryReadState(out stateCode))
+            {
+                Console.WriteLine("  Location:    {0}", DescribeState(stateCode));
+                if (stateCode == 2)
+                {
+                    Console.WriteLine("               Enable Settings > Privacy & security > Location");
+                    Console.WriteLine("               and 'Let desktop apps access your location'.");
+                }
+            }
+            else
+            {
+                Console.WriteLine("  Location:    Unknown (state not published)");
+            }
         }
 
         Console.WriteLine();
@@ -432,7 +586,7 @@ class LocationGlue
 
         Console.WriteLine();
         Console.WriteLine("  ============================================");
-        Console.WriteLine("    LocationGlue v1.2.0 - Setup");
+        Console.WriteLine("    LocationGlue v" + Version + " - Setup");
         Console.WriteLine("    Keep Windows 11 location icon always visible");
         Console.WriteLine("  ============================================");
         Console.WriteLine();
@@ -460,8 +614,8 @@ class LocationGlue
 
         if (line == "I" && !installed)
         {
-            // Clean up any stale state first
-            try { Uninstall(); } catch { }
+            // Stop any manually started instances first (no task exists yet)
+            StopRunningInstances(Process.GetCurrentProcess().Id);
             Install();
             Console.WriteLine();
             Console.WriteLine("Starting now...");
@@ -479,11 +633,6 @@ class LocationGlue
         else if (line == "R" && installed)
         {
             Uninstall();
-            foreach (var p in Process.GetProcessesByName("LocationGlue"))
-            {
-                try { p.Kill(); } catch { }
-            }
-            Thread.Sleep(2000);
             Install();
             Console.WriteLine();
             StartRunProcess();
@@ -521,7 +670,7 @@ class LocationGlue
 
     static void PrintUsage()
     {
-        Console.WriteLine("LocationGlue v1.2.0 — Keep location icon always visible (.NET Framework 4.8)");
+        Console.WriteLine("LocationGlue v" + Version + " — Keep location icon always visible (.NET Framework 4.8)");
         Console.WriteLine();
         Console.WriteLine("  LocationGlue.exe            Run foreground");
         Console.WriteLine("  LocationGlue.exe setup      Interactive setup menu");
